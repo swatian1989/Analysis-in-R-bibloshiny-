@@ -1,0 +1,338 @@
+############################################################
+# Comprehensive Bibliometric & Scientometric Analysis (R)
+# Databases: Scopus, Web of Science (WoS), PubMed
+# Outputs: merged dataset, summary tables, figures, networks
+#
+# Repo structure (recommended):
+#  repo/
+#   ├─ data/    (place exported files here)
+#   │   ├─ scopus_data.bib
+#   │   ├─ wos_data.txt
+#   │   └─ pubmed_data.nbib
+#   ├─ output/  (auto-created)
+#   └─ bibliometric_analysis.R
+#
+# Author: [Your Name]
+# Date: [YYYY-MM-DD]
+############################################################
+
+# ---------------------------
+# 0) CONFIG
+# ---------------------------
+data_dir   <- "data"
+output_dir <- "output"
+fig_dir    <- file.path(output_dir, "figures")
+
+scopus_file <- file.path(data_dir, "scopus_data.bib")
+wos_file    <- file.path(data_dir, "wos_data.txt")
+pubmed_file <- file.path(data_dir, "pubmed_data.nbib")
+
+sep_field        <- ";"      # bibliometrix separator for multi-valued fields
+k_summary        <- 15       # top k items in summary
+n_network        <- 30       # number of nodes in network plots
+top_cited_n      <- 20       # top cited documents
+top_kw_growth    <- 10       # top keywords for growth plot
+fuzzy_title_dedup <- TRUE    # uses duplicatedMatching() for near-duplicate titles
+title_dedup_tol  <- 0.95     # similarity tolerance for fuzzy title matching
+thematic_years   <- c(2015, 2020, 2025)  # cutpoints for thematic evolution
+set.seed(1234)
+
+# ---------------------------
+# 1) PACKAGES
+# ---------------------------
+packages <- c("bibliometrix", "openxlsx", "ggplot2", "dplyr")
+to_install <- setdiff(packages, rownames(installed.packages()))
+if (length(to_install) > 0) install.packages(to_install)
+
+library(bibliometrix)
+library(openxlsx)
+library(ggplot2)
+library(dplyr)
+
+# ---------------------------
+# 2) HELPERS
+# ---------------------------
+dir.create(output_dir, showWarnings = FALSE, recursive = TRUE)
+dir.create(fig_dir, showWarnings = FALSE, recursive = TRUE)
+
+assert_files_exist <- function(paths) {
+  missing <- paths[!file.exists(paths)]
+  if (length(missing) > 0) {
+    stop(
+      paste0(
+        "Missing input file(s):\n- ",
+        paste(missing, collapse = "\n- "),
+        "\n\nPlace exports inside the 'data/' folder with these exact names."
+      ),
+      call. = FALSE
+    )
+  }
+}
+
+fill_na_character_only <- function(df, value = "Unknown") {
+  is_char <- vapply(df, is.character, logical(1))
+  df[is_char] <- lapply(df[is_char], function(x) { x[is.na(x)] <- value; x })
+  df
+}
+
+save_text <- function(x, path) {
+  con <- file(path, open = "wt", encoding = "UTF-8")
+  on.exit(close(con), add = TRUE)
+  writeLines(x, con = con)
+}
+
+safe_run <- function(expr, label) {
+  tryCatch(
+    expr,
+    error = function(e) message("[Skipped: ", label, "] ", e$message),
+    warning = function(w) message("[Warning: ", label, "] ", w$message)
+  )
+}
+
+save_base_plot <- function(filename, width = 2400, height = 1600, res = 300, plot_expr) {
+  png(filename, width = width, height = height, res = res)
+  on.exit(dev.off(), add = TRUE)
+  plot_expr()
+}
+
+# ---------------------------
+# 3) LOAD & CONVERT
+# ---------------------------
+assert_files_exist(c(scopus_file, wos_file, pubmed_file))
+
+message("Reading exports...")
+scopus <- convert2df(scopus_file, dbsource = "scopus", format = "bibtex")
+wos    <- convert2df(wos_file,    dbsource = "wos",    format = "plaintext")
+pubmed <- convert2df(pubmed_file, dbsource = "pubmed", format = "pubmed")
+
+# ---------------------------
+# 4) MERGE & DEDUPLICATE
+# ---------------------------
+message("Merging + deduplicating...")
+combined <- mergeDbSources(scopus, wos, pubmed, remove.duplicated = TRUE)
+
+# Extra DOI dedup (only when DOI is present and non-empty)
+if ("DI" %in% names(combined)) {
+  doi <- combined$DI
+  doi <- ifelse(is.na(doi) | trimws(doi) == "", NA, trimws(doi))
+  keep <- !(duplicated(doi) & !is.na(doi))
+  combined <- combined[keep, ]
+}
+
+# Extra Title dedup (exact)
+if ("TI" %in% names(combined)) {
+  ti <- combined$TI
+  ti <- ifelse(is.na(ti) | trimws(ti) == "", NA, trimws(ti))
+  keep <- !(duplicated(ti) & !is.na(ti))
+  combined <- combined[keep, ]
+}
+
+# Optional fuzzy title matching (near-duplicates)
+if (fuzzy_title_dedup && "TI" %in% names(combined)) {
+  combined <- duplicatedMatching(combined, Field = "TI", exact = FALSE, tol = title_dedup_tol)
+}
+
+# Keep numeric columns numeric; fill NA only in character columns
+combined <- fill_na_character_only(combined, value = "Unknown")
+
+# Save merged dataset
+write.xlsx(combined, file.path(output_dir, "combined_data.xlsx"))
+write.csv(combined,  file.path(output_dir, "combined_data.csv"), row.names = FALSE)
+saveRDS(combined,    file.path(output_dir, "combined_data.rds"))
+
+message("Records after merge/dedup: ", nrow(combined))
+
+# ---------------------------
+# 5) DESCRIPTIVE ANALYSIS
+# ---------------------------
+message("Running biblioAnalysis...")
+results <- biblioAnalysis(combined, sep = sep_field)
+sum_res <- summary(results, k = k_summary, pause = FALSE)
+
+# Save summary text
+sum_txt <- capture.output(print(sum_res))
+save_text(sum_txt, file.path(output_dir, "bibliometrix_summary.txt"))
+saveRDS(results, file.path(output_dir, "biblio_results.rds"))
+saveRDS(sum_res, file.path(output_dir, "biblio_summary.rds"))
+
+# Optional: export key tables if present
+safe_run({
+  if (!is.null(sum_res$MostProdAuthors)) write.csv(sum_res$MostProdAuthors, file.path(output_dir, "most_productive_authors.csv"), row.names = FALSE)
+}, "Export MostProdAuthors")
+
+safe_run({
+  if (!is.null(sum_res$MostRelSources)) write.csv(sum_res$MostRelSources, file.path(output_dir, "most_relevant_sources.csv"), row.names = FALSE)
+}, "Export MostRelSources")
+
+safe_run({
+  if (!is.null(sum_res$MostRelCountries)) write.csv(sum_res$MostRelCountries, file.path(output_dir, "most_relevant_countries.csv"), row.names = FALSE)
+}, "Export MostRelCountries")
+
+# ---------------------------
+# 6) ANNUAL SCIENTIFIC PRODUCTION (manual, robust)
+# ---------------------------
+safe_run({
+  if (!("PY" %in% names(combined))) stop("Field PY (Publication Year) not found.")
+
+  annual <- as.data.frame(table(combined$PY), stringsAsFactors = FALSE)
+  names(annual) <- c("Year", "Publications")
+  annual$Year <- suppressWarnings(as.integer(as.character(annual$Year)))
+  annual <- annual[!is.na(annual$Year), ]
+  annual <- annual[order(annual$Year), ]
+
+  write.csv(annual, file.path(output_dir, "annual_scientific_production.csv"), row.names = FALSE)
+
+  p <- ggplot(annual, aes(x = Year, y = Publications)) +
+    geom_line() + geom_point() +
+    labs(title = "Annual Scientific Production", x = "Year", y = "Number of Publications")
+
+  ggsave(file.path(fig_dir, "annual_scientific_production.png"), p, width = 8, height = 5, dpi = 300)
+  ggsave(file.path(fig_dir, "annual_scientific_production.pdf"), p, width = 8, height = 5)
+}, "Annual production")
+
+# ---------------------------
+# 7) TOP CITED DOCUMENTS
+# ---------------------------
+safe_run({
+  if (!("TC" %in% names(combined))) stop("Field TC (Total Citations) not found.")
+
+  most_cited <- combined %>%
+    mutate(TC = suppressWarnings(as.numeric(TC))) %>%
+    arrange(desc(TC)) %>%
+    slice(1:min(top_cited_n, n())) %>%
+    mutate(
+      AU_short = if ("AU" %in% names(.)) substr(AU, 1, 18) else "Unknown",
+      TI_short = if ("TI" %in% names(.)) substr(TI, 1, 60) else "Unknown",
+      Label = paste0(AU_short, " — ", TI_short, "...")
+    )
+
+  write.csv(most_cited, file.path(output_dir, "top_cited_documents.csv"), row.names = FALSE)
+
+  p <- ggplot(most_cited, aes(x = reorder(Label, TC), y = TC)) +
+    geom_col() +
+    coord_flip() +
+    labs(title = paste0("Top ", nrow(most_cited), " Most Cited Documents"), x = NULL, y = "Total Citations")
+
+  ggsave(file.path(fig_dir, "top_cited_documents.png"), p, width = 10, height = 7, dpi = 300)
+  ggsave(file.path(fig_dir, "top_cited_documents.pdf"), p, width = 10, height = 7)
+}, "Top cited documents")
+
+# ---------------------------
+# 8) NETWORK ANALYSIS (saved as PNG)
+# ---------------------------
+safe_run({
+  NetMatrix <- biblioNetwork(combined, analysis = "co-citation", network = "references", sep = sep_field)
+  save_base_plot(
+    file.path(fig_dir, "network_co_citation_references.png"),
+    plot_expr = function() {
+      networkPlot(NetMatrix, n = n_network, type = "fruchterman", size = TRUE, title = "Co-Citation Network (References)")
+    }
+  )
+}, "Co-citation network")
+
+safe_run({
+  CollabAuth <- biblioNetwork(combined, analysis = "collaboration", network = "authors", sep = sep_field)
+  save_base_plot(
+    file.path(fig_dir, "network_author_collaboration.png"),
+    plot_expr = function() {
+      networkPlot(CollabAuth, n = n_network, type = "circle", size = TRUE, title = "Author Collaboration Network")
+    }
+  )
+}, "Author collaboration network")
+
+safe_run({
+  CollabCountry <- biblioNetwork(combined, analysis = "collaboration", network = "countries", sep = sep_field)
+  save_base_plot(
+    file.path(fig_dir, "network_country_collaboration.png"),
+    plot_expr = function() {
+      networkPlot(CollabCountry, n = n_network, type = "sphere", title = "Country Collaboration Network")
+    }
+  )
+}, "Country collaboration network")
+
+safe_run({
+  KeyNet <- biblioNetwork(combined, analysis = "co-occurrences", network = "keywords", sep = sep_field)
+  save_base_plot(
+    file.path(fig_dir, "network_keyword_cooccurrence.png"),
+    plot_expr = function() {
+      networkPlot(KeyNet, n = n_network, type = "fruchterman", size = TRUE, title = "Keyword Co-occurrence Network")
+    }
+  )
+}, "Keyword co-occurrence network")
+
+# ---------------------------
+# 9) THEMATIC & CONCEPTUAL ANALYSIS (may depend on dataset size/quality)
+# ---------------------------
+safe_run({
+  save_base_plot(
+    file.path(fig_dir, "thematic_map.png"),
+    plot_expr = function() thematicMap(combined, field = "ID", n = 250, minfreq = 5, stemming = FALSE)
+  )
+}, "thematicMap")
+
+safe_run({
+  save_base_plot(
+    file.path(fig_dir, "conceptual_structure_mca.png"),
+    plot_expr = function() conceptualStructure(combined, field = "ID", method = "MCA", minDegree = 4)
+  )
+}, "conceptualStructure")
+
+safe_run({
+  # Note: years must be valid cutpoints within your PY range
+  save_base_plot(
+    file.path(fig_dir, "thematic_evolution.png"),
+    plot_expr = function() thematicEvolution(combined, field = "ID", years = thematic_years, n = 250, minFreq = 2)
+  )
+}, "thematicEvolution")
+
+# ---------------------------
+# 10) KEYWORD GROWTH (correct function: KeywordGrowth)
+# ---------------------------
+safe_run({
+  topKW <- KeywordGrowth(combined, Tag = "ID", sep = sep_field, top = top_kw_growth, cdf = TRUE)
+  write.csv(topKW, file.path(output_dir, "keyword_growth.csv"), row.names = FALSE)
+
+  # Convert wide -> long (no extra packages)
+  years <- topKW$Year
+  kw_names <- setdiff(names(topKW), "Year")
+  long_df <- data.frame(
+    Year = rep(years, times = length(kw_names)),
+    Keyword = rep(kw_names, each = length(years)),
+    Value = as.vector(as.matrix(topKW[, kw_names, drop = FALSE]))
+  )
+
+  p <- ggplot(long_df, aes(x = Year, y = Value, group = Keyword)) +
+    geom_line() +
+    labs(title = "Keyword Growth Over Time (cumulative)", x = "Year", y = "Cumulative Occurrences")
+
+  ggsave(file.path(fig_dir, "keyword_growth.png"), p, width = 9, height = 6, dpi = 300)
+  ggsave(file.path(fig_dir, "keyword_growth.pdf"), p, width = 9, height = 6)
+}, "KeywordGrowth")
+
+# ---------------------------
+# 11) BRADFORD & LOTKA
+# ---------------------------
+safe_run({
+  br <- bradford(combined, k = 10)
+  saveRDS(br, file.path(output_dir, "bradford.rds"))
+  save_text(capture.output(print(br)), file.path(output_dir, "bradford.txt"))
+}, "Bradford")
+
+safe_run({
+  lk <- lotka(results)
+  saveRDS(lk, file.path(output_dir, "lotka.rds"))
+  save_text(capture.output(print(lk)), file.path(output_dir, "lotka.txt"))
+}, "Lotka")
+
+# ---------------------------
+# 12) SESSION INFO (reproducibility)
+# ---------------------------
+save_text(capture.output(sessionInfo()), file.path(output_dir, "sessionInfo.txt"))
+
+message("✅ Done! Outputs saved in: ", normalizePath(output_dir))
+message("📊 Figures saved in: ", normalizePath(fig_dir))
+
+# ---------------------------
+# 13) OPTIONAL: INTERACTIVE DASHBOARD
+# ---------------------------
+# biblioshiny()
